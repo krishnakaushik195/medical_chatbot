@@ -2,44 +2,48 @@
 
 import os
 import json
+from datetime import datetime
+from typing import Dict, Any, List, Optional
+
 from dotenv import load_dotenv
+from fastapi import FastAPI, Body, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+# Google Gemini
 from google import genai
 from google.genai import types
 
+# ---------- Config ----------
 DATASET_FILE = "qa_dataset.json"
+DOC_DIRECTORY = "."  # put your .txt domain files here (e.g., dermatology.txt, cardiology.txt)
 
-# --- 0. Load & Save Dataset ---
-def load_dataset():
-    """Load Q/A dataset from file if exists."""
+# ---------- Storage helpers ----------
+def load_dataset() -> Dict[str, Any]:
     if os.path.exists(DATASET_FILE):
         with open(DATASET_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     return {}
 
-def save_dataset(dataset):
-    """Save Q/A dataset to file."""
+def save_dataset(dataset: Dict[str, Any]) -> None:
     with open(DATASET_FILE, "w", encoding="utf-8") as f:
         json.dump(dataset, f, indent=2, ensure_ascii=False)
 
-
-# --- 1. Load Documents into a Dictionary ---
-def load_documents_to_dict(directory_path):
-    print(f"Loading documents from: {directory_path}")
+def load_documents_to_dict(directory_path: str) -> Dict[str, str]:
     documents = {}
     for filename in os.listdir(directory_path):
         if filename.endswith(".txt"):
-            tag = os.path.splitext(filename)[0]  # filename without extension
+            tag = os.path.splitext(filename)[0]
             filepath = os.path.join(directory_path, filename)
             with open(filepath, "r", encoding="utf-8") as f:
                 documents[tag] = f.read()
-    if not documents:
-        print("No documents found. Please check the directory and file extensions.")
     return documents
 
-
-# --- 2. First Gemini Call: Predict the Document Tag ---
-def predict_tag_with_gemini(client, question, tags):
-    print("First Gemini Call: Predicting tag...")
+# ---------- Gemini calls ----------
+def predict_tag_with_gemini(client, question: str, tags: List[str]) -> str:
+    # If no tags available, default to general_health
+    if not tags:
+        return "general_health"
 
     tags_list = ", ".join(tags)
     prompt = f"""
@@ -50,25 +54,17 @@ def predict_tag_with_gemini(client, question, tags):
 
     Available Specialties: [{tags_list}]
     """
-
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash", contents=prompt
-        )
-        predicted_tag = response.text.strip().lower()
+        response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        predicted_tag = (response.text or "").strip().lower()
         for tag in tags:
             if tag.lower() in predicted_tag:
                 return tag
         return "general_health"
-    except Exception as e:
-        print(f"Error during tag prediction: {e}")
+    except Exception:
         return "general_health"
 
-
-# --- 3. Second Gemini Call: Generate Answer from Selected Document ---
-def get_answer_with_gemini(client, question, context):
-    print("Second Gemini Call: Generating answer...")
-
+def get_answer_with_gemini(client, question: str, context: str) -> str:
     prompt = f"""
     Please answer the user's question using ONLY the information in 'Context'.
     Do not use external knowledge. If the answer is not found in the context,
@@ -81,106 +77,177 @@ def get_answer_with_gemini(client, question, context):
 
     Question: {question}
     """
-
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-pro", contents=prompt
-        )
-        return response.text.strip()
-    except Exception as e:
-        print(f"Error during answer generation: {e}")
+        response = client.models.generate_content(model="gemini-2.5-pro", contents=prompt)
+        return (response.text or "").strip()
+    except Exception:
         return "Sorry, I encountered an error while generating the answer."
 
-
-# --- 4. Web Search with Gemini's Built-in Tool ---
-def web_search(client, query):
-    print(f"\nPerforming web search for: '{query}'")
+def web_search(client, query: str) -> str:
     try:
         grounding_tool = types.Tool(google_search=types.GoogleSearch())
         config = types.GenerateContentConfig(tools=[grounding_tool])
-
         response = client.models.generate_content(
             model="gemini-2.5-flash", contents=query, config=config
         )
-        return response.text.strip()
+        return (response.text or "").strip()
     except Exception as e:
         return f"Error during web search: {e}"
 
+# ---------- FastAPI setup ----------
+load_dotenv()
+api_key = os.getenv("GEMINI_API_KEY")
+if not api_key:
+    raise RuntimeError("Error: GEMINI_API_KEY not found in .env file.")
 
-# --- 5. Main Chat Loop ---
-def main():
-    load_dotenv()
-    api_key = os.getenv("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key)
+documents_dict: Dict[str, str] = load_documents_to_dict(DOC_DIRECTORY)
+dataset: Dict[str, Any] = load_dataset()
+available_tags: List[str] = list(documents_dict.keys())
 
-    if not api_key:
-        print("Error: GEMINI_API_KEY not found in your .env file.")
-        return
+app = FastAPI(title="Medical Q&A Chatbot (Gemini + FastAPI)", version="1.0.0")
 
-    client = genai.Client(api_key=api_key)
+# (Optional) enable CORS for local dev / web clients
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten for prod
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-    # Load docs & dataset
-    doc_directory = "."
-    documents_dict = load_documents_to_dict(doc_directory)
-    dataset = load_dataset()
+# In-memory conversation history (kept simple)
+conversation_history: List[Dict[str, Any]] = []
+
+# ---------- Pydantic models ----------
+class QuestionRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+
+class AskResponse(BaseModel):
+    answer: str
+    tag: Optional[str] = None
+    source: Optional[str] = None
+    cached: bool = False
+
+class SatisfactionRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    satisfied: bool
+
+class HistoryItem(BaseModel):
+    question: str
+    answer: str
+    tag: Optional[str]
+    source: Optional[str]
+    timestamp: str
+
+# ---------- Endpoints ----------
+@app.get("/health")
+def health():
+    return {"status": "ok", "docs_loaded": len(documents_dict), "cache_size": len(dataset)}
+
+@app.post("/ask", response_model=AskResponse)
+def ask_question(req: QuestionRequest):
+    user_input = req.question.strip()
 
     if not documents_dict:
-        print("Error: No .txt document files found in the current folder.")
-        return
+        raise HTTPException(status_code=500, detail="No .txt documents found. Place your domain files next to main.py.")
 
-    available_tags = list(documents_dict.keys())
-    conversation_history = []
-
-    print("\n--- Medical Q&A Chatbot (2-Step Gemini + Memory) ---")
-    print("Ask a question or type 'exit' to quit.")
-
-    while True:
-        user_input = input("\n> You: ")
-        if user_input.lower() == "exit":
-            break
-
-        # Step 0: Check dataset first
-        if user_input in dataset:
-            cached_answer = dataset[user_input]["answer"]
-            print(f"\n< Bot (From Memory): {cached_answer}")
-            continue
-
-        # Step 1: Predict tag
-        predicted_tag = predict_tag_with_gemini(client, user_input, available_tags)
-        print(f"Predicted Tag: {predicted_tag}")
-
-        # Step 2: Select context
-        document_context = documents_dict.get(predicted_tag)
-        if not document_context:
-            print(f"< Bot: I could not find information for '{predicted_tag}'.")
-            continue
-
-        # Step 3: Answer
-        answer = get_answer_with_gemini(client, user_input, document_context)
-        print(f"\n< Bot: (From: {predicted_tag}.txt) {answer}")
-
-        # Store conversation (dataset + history)
-        dataset[user_input] = {"answer": answer, "tag": predicted_tag, "source": "document"}
-        save_dataset(dataset)
-
-        conversation_history.append(
-            {"question": user_input, "answer": answer, "tag": predicted_tag}
+    # Step 0: Check dataset (memory)
+    if user_input in dataset:
+        entry = dataset[user_input]
+        conversation_history.append({
+            "question": user_input,
+            "answer": entry.get("answer", ""),
+            "tag": entry.get("tag"),
+            "source": entry.get("source"),
+            "timestamp": datetime.utcnow().isoformat()
+        })
+        return AskResponse(
+            answer=entry.get("answer", ""),
+            tag=entry.get("tag"),
+            source=entry.get("source"),
+            cached=True
         )
 
-        # Satisfaction check
-        satisfaction = input("\n> Were you satisfied with the answer? (yes/no): ").lower()
-        if satisfaction == "no":
-            web_result = web_search(client, user_input)
-            print(f"< Bot (Web Search): {web_result}")
+    # Step 1: Predict tag
+    predicted_tag = predict_tag_with_gemini(client, user_input, available_tags)
 
-            # Save web search answer too
-            dataset[user_input] = {"answer": web_result, "tag": "web_search", "source": "web"}
-            save_dataset(dataset)
+    # Step 2: Get context
+    document_context = documents_dict.get(predicted_tag)
+    if not document_context:
+        # fallback if tag not found
+        document_context = documents_dict.get("general_health", "")
 
-    # End - Print session history
-    print("\n--- Conversation History ---")
-    for entry in conversation_history:
-        print(f"Q: {entry['question']}\nA: {entry['answer']} (Tag: {entry['tag']})\n")
+    # Step 3: Answer from document
+    answer = get_answer_with_gemini(client, user_input, document_context)
 
+    # Save memory + history
+    dataset[user_input] = {"answer": answer, "tag": predicted_tag, "source": "document"}
+    save_dataset(dataset)
 
-if __name__ == "__main__":
-    main()
+    conversation_history.append({
+        "question": user_input,
+        "answer": answer,
+        "tag": predicted_tag,
+        "source": "document",
+        "timestamp": datetime.utcnow().isoformat()
+    })
+
+    return AskResponse(answer=answer, tag=predicted_tag, source="document", cached=False)
+
+@app.post("/feedback", response_model=AskResponse)
+def feedback(req: SatisfactionRequest):
+    user_input = req.question.strip()
+
+    if req.satisfied:
+        conversation_history.append({
+            "question": user_input,
+            "answer": dataset.get(user_input, {}).get("answer", ""),
+            "tag": dataset.get(user_input, {}).get("tag"),
+            "source": dataset.get(user_input, {}).get("source"),
+            "timestamp": datetime.utcnow().isoformat(),
+        })
+        return AskResponse(
+            answer="Thanks for your feedback! Glad you’re satisfied.",
+            tag=None,
+            source=None,
+            cached=False
+        )
+
+    # Not satisfied → do web search
+    web_result = web_search(client, user_input)
+
+    # Save web result as the updated answer
+    dataset[user_input] = {"answer": web_result, "tag": "web_search", "source": "web"}
+    save_dataset(dataset)
+
+    conversation_history.append({
+        "question": user_input,
+        "answer": web_result,
+        "tag": "web_search",
+        "source": "web",
+        "timestamp": datetime.utcnow().isoformat()
+    })
+
+    return AskResponse(answer=web_result, tag="web_search", source="web", cached=False)
+
+@app.get("/history", response_model=List[HistoryItem])
+def history(limit: int = 50):
+    return [
+        HistoryItem(
+            question=entry["question"],
+            answer=entry["answer"],
+            tag=entry.get("tag"),
+            source=entry.get("source"),
+            timestamp=entry["timestamp"],
+        )
+        for entry in conversation_history[-limit:]
+    ]
+
+@app.post("/reload-docs")
+def reload_docs():
+    """Reload .txt documents without restarting the server."""
+    global documents_dict, available_tags
+    documents_dict = load_documents_to_dict(DOC_DIRECTORY)
+    available_tags = list(documents_dict.keys())
+    return {"docs_loaded": len(documents_dict), "available_tags": available_tags}

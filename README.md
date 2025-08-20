@@ -6,7 +6,7 @@ It uses a Retrieval-Augmented Generation (RAG) approach. When a user asks a ques
 
 ## Features
 
--   **AI-Powered Topic Classification**: Uses `gemini-1.5-flash` to intelligently categorize user questions into predefined medical specialties.
+-   **AI-Powered Topic Classification**: Uses `gemini-2.5-pro` to intelligently categorize user questions into predefined medical specialties.
 -   **Retrieval-Augmented Generation (RAG)**: Answers questions based on the content of local `.txt` files, ensuring domain-specific and controlled responses.
 -   **Feedback Loop**: Includes a `/feedback` endpoint where users can indicate if they are satisfied. Unsatisfactory answers trigger a web search using Gemini for a more comprehensive response.
 -   **Persistent Memory**: Caches all question-answer pairs in a `qa_dataset.json` file to provide instant answers for previously asked questions.
